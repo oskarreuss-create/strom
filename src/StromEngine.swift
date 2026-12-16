@@ -9,6 +9,7 @@ import Combine
 @_silgen_name("strom_add") private func engineAdd(_ p: UnsafeMutableRawPointer?, _ source: UnsafePointer<CChar>, _ path: UnsafePointer<CChar>, _ paused: Int32, _ resume: UnsafePointer<CChar>, _ sharing: Int32, _ allowMissingSource: Int32) -> Int32
 @_silgen_name("strom_pause") private func enginePause(_ p: UnsafeMutableRawPointer?, _ id: Int32, _ paused: Int32)
 @_silgen_name("strom_remove") private func engineRemove(_ p: UnsafeMutableRawPointer?, _ id: Int32)
+@_silgen_name("strom_recheck") private func engineRecheck(_ p: UnsafeMutableRawPointer?, _ id: Int32)
 @_silgen_name("strom_priority") private func enginePriority(_ p: UnsafeMutableRawPointer?, _ id: Int32, _ value: Int32)
 @_silgen_name("strom_resume_can_replace_source") private func resumeCanReplaceSource(_ resume: UnsafePointer<CChar>, _ source: UnsafePointer<CChar>) -> Int32
 @_silgen_name("strom_checkpoint") private func engineCheckpoint(_ p: UnsafeMutableRawPointer?, _ wait: Int32)
@@ -75,7 +76,6 @@ struct SavedTorrent: Codable {
     var plusAllowed: () -> Bool = { false }
     private var cleanupAttempted: Set<Int32> = []
     private var previousUploads: [Int32: Int64] = [:]
-    private var unresolved: [SavedTorrent] = []
     private var storageHealthy = true
     private let storageKey = "strom.saved.torrents.v1"
 
@@ -84,7 +84,15 @@ struct SavedTorrent: Codable {
         guard handle != nil else { report("Не удалось запустить торрент-движок."); return }
         if let data = UserDefaults.standard.data(forKey: storageKey) {
             if let saved = try? JSONDecoder().decode([SavedTorrent].self, from: data) {
-                for item in saved where !add(item.source, directory: item.directory, paused: item.paused || item.stopped, save: false, saved: item) { unresolved.append(item) }
+                // Nothing starts by itself when the program opens: every saved download comes back paused and waits for the user to resume it.
+                for item in saved {
+                    var restored = item; restored.paused = true
+                    if !add(item.source, directory: item.directory, paused: true, save: false, saved: restored) {
+                        // A saved row must remain removable even without its torrent or checkpoint.
+                        restored.stopped = true
+                        records[-Int32(records.count) - 1] = restored
+                    }
+                }
                 persist()
             } else {
                 storageHealthy = false
@@ -97,7 +105,7 @@ struct SavedTorrent: Codable {
     isolated deinit {
         timer?.invalidate()
         if !didFlush {
-            if storageHealthy, let data = try? JSONEncoder().encode(records.sorted { $0.key < $1.key }.map(\.value) + unresolved) { UserDefaults.standard.set(data, forKey: storageKey) }
+            if storageHealthy, let data = try? JSONEncoder().encode(savedList()) { UserDefaults.standard.set(data, forKey: storageKey) }
             engineCheckpoint(handle, 1)
         }
         engineDestroy(handle)
@@ -120,8 +128,11 @@ struct SavedTorrent: Codable {
         catch { report("Не удалось сохранить состояние загрузки.", detail: error.localizedDescription); return false }
         let resume = base.appendingPathComponent(record.resumeID + ".fastresume").path
         let sharing = record.sharingOverride ?? UserDefaults.standard.bool(forKey: "allowSharing")
-        let id = source.withCString { s in directory.withCString { d in resume.withCString { r in engineAdd(handle, s, d, paused ? 1 : 0, r, sharing ? 1 : 0, record.torrentRemoved ? 1 : 0) } } }
-        guard id >= 0 else { report("Не удалось добавить торрент.", detail: engineError().map { String(cString: $0) } ?? ""); return false }
+        let id = source.withCString { s in directory.withCString { d in resume.withCString { r in engineAdd(handle, s, d, paused ? 1 : 0, r, sharing ? 1 : 0, record.torrentRemoved || saved != nil ? 1 : 0) } } }
+        guard id >= 0 else {
+            if saved == nil { report("Не удалось добавить торрент.", detail: engineError().map { String(cString: $0) } ?? "") }
+            return false
+        }
         records[id] = record
         history[id] = records[id]?.speedHistory ?? []
         enginePriority(handle, id, Int32(records[id]?.priority ?? 3))
@@ -129,34 +140,35 @@ struct SavedTorrent: Codable {
         refresh()
         return true
     }
+    /// Downloads that were paused and got resumed only so the user could watch them: after a restart they must be paused again.
+    private var watchResumed: Set<Int32> = []
+    private func savedList() -> [SavedTorrent] {
+        let available = records.filter { $0.key >= 0 }.sorted { $0.key < $1.key }
+        let unavailable = records.filter { $0.key < 0 }.sorted { $0.key > $1.key }
+        return (available + unavailable).map { id, record in var r = record; if watchResumed.contains(id) { r.paused = true }; return r }
+    }
+    func resumeForWatching(_ item: TorrentItem) {
+        guard records[item.id]?.paused == true else { return }
+        pause(item); watchResumed.insert(item.id); persist()
+    }
     func pause(_ item: TorrentItem) {
+        guard item.id >= 0 else { return }
+        watchResumed.remove(item.id)
         let wasPaused = records[item.id]?.paused ?? false
         enginePause(handle, item.id, wasPaused ? 0 : 1)
         records[item.id]?.paused = !wasPaused; records[item.id]?.stopped = false; persist(); refresh()
     }
-    func stop(_ item: TorrentItem) { enginePause(handle, item.id, 1); records[item.id]?.paused = true; records[item.id]?.stopped = true; persist(); refresh() }
-    @discardableResult func remove(_ item: TorrentItem, includingData: Bool = false) -> Bool {
-        guard let record = records[item.id] else { return false }
-        if includingData {
-            let name = item.name
-            guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
-                report("Не удалось безопасно определить скачанный файл."); return false
-            }
-            let directory = URL(fileURLWithPath: record.directory, isDirectory: true).standardizedFileURL
-            let target = directory.appendingPathComponent(name).standardizedFileURL
-            guard target.deletingLastPathComponent() == directory else { report("Не удалось безопасно определить скачанный файл."); return false }
-            let shared = records.contains { id, other in
-                guard id != item.id, other.directory == record.directory,
-                      let otherItem = items.first(where: { $0.id == id }) else { return false }
-                return otherItem.name == name
-            }
-            guard !shared else { report("Этот файл используется другой загрузкой."); return false }
-            guard FileManager.default.fileExists(atPath: target.path) else { report("Скачанный файл не найден."); return false }
-            enginePause(handle, item.id, 1)
-            records[item.id]?.paused = true; persist()
-            do { try FileManager.default.trashItem(at: target, resultingItemURL: nil) }
-            catch { report("Не удалось переместить скачанный файл в Корзину.", detail: error.localizedDescription); refresh(); return false }
-        }
+    /// Compares the files with the torrent again and downloads only what is missing or damaged.
+    func verify(_ item: TorrentItem) {
+        guard item.id >= 0 else { return }
+        watchResumed.remove(item.id)
+        engineRecheck(handle, item.id)
+        records[item.id]?.paused = false; records[item.id]?.stopped = false; persist(); refresh()
+    }
+    func stop(_ item: TorrentItem) { watchResumed.remove(item.id); enginePause(handle, item.id, 1); records[item.id]?.paused = true; records[item.id]?.stopped = true; persist(); refresh() }
+    @discardableResult func remove(_ item: TorrentItem) -> Bool {
+        guard records[item.id] != nil else { return false }
+        watchResumed.remove(item.id)
         engineRemove(handle, item.id); records.removeValue(forKey: item.id); history.removeValue(forKey: item.id); previousUploads.removeValue(forKey: item.id); sessionSpeeds.removeValue(forKey: item.id); cleanupAttempted.remove(item.id); notifiedStarts.remove(item.id); persist(); refresh(); return true
     }
     private func removeCompletedTorrentCopy(_ item: TorrentItem) {
@@ -179,7 +191,7 @@ struct SavedTorrent: Codable {
     }
     private func persist() {
         guard storageHealthy else { return }
-        let saved = records.sorted { $0.key < $1.key }.map(\.value) + unresolved
+        let saved = savedList()
         if let data = try? JSONEncoder().encode(saved) { UserDefaults.standard.set(data, forKey: storageKey) }
     }
     private func refresh(recordStatistics: Bool = false) {
@@ -200,7 +212,13 @@ struct SavedTorrent: Codable {
                     if item.paused || item.complete { notifiedStarts.remove(item.id) }
                 }
             }
-            items = decoded
+            let unavailable = records.filter { $0.key < 0 }.sorted { $0.key > $1.key }.map { id, record in
+                let source = URL(fileURLWithPath: record.source)
+                let name = source.pathExtension.lowercased() == "torrent" ? source.deletingPathExtension().lastPathComponent : source.lastPathComponent
+                return TorrentItem(id: id, name: name, progress: 0, size: 0, done: 0, rate: 0, peers: 0, seeds: 0,
+                                   elapsed: 0, uploaded: 0, checking: false, complete: false, paused: true, error: "")
+            }
+            items = decoded + unavailable
             for item in decoded where item.safeHold == true && records[item.id]?.paused == false {
                 records[item.id]?.paused = true
                 persist()

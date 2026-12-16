@@ -24,7 +24,8 @@ swiftc "$root/src/StromSleepWatchdog.swift" -o "$app/Contents/MacOS/StromSleepWa
 cp "$root/resources/Info.plist" "$app/Contents/Info.plist"
 cp "$root/resources/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 cp "$root/resources/StromLogo.png" "$app/Contents/Resources/StromLogo.png"
-[ -d "$root/resources/desktop-icon" ] && cp "$root"/resources/desktop-icon/*.icns "$app/Contents/Resources/"
+cp "$root/resources/StromLogoDark.png" "$app/Contents/Resources/StromLogoDark.png"
+cp "$root/resources/AppIconMain.png" "$root/resources/AppIconDark.png" "$root/resources/AppIconLight.png" "$app/Contents/Resources/"
 [ -f "$root/resources/GitHubMark.png" ] && cp "$root/resources/GitHubMark.png" "$app/Contents/Resources/GitHubMark.png"
 [ -f "$root/resources/PlayerIcon.png" ] && cp "$root/resources/PlayerIcon.png" "$app/Contents/Resources/PlayerIcon.png"
 [ -f "$root/resources/PlayerGlyph.png" ] && cp "$root/resources/PlayerGlyph.png" "$app/Contents/Resources/PlayerGlyph.png"
@@ -32,9 +33,15 @@ cp "$root/resources/StromLogo.png" "$app/Contents/Resources/StromLogo.png"
 cp "$LIBTORRENT_LIB/libtorrent-rasterbar.2.0.15.dylib" "$app/Contents/Frameworks/libtorrent-rasterbar.2.0.dylib"
 cp -L "$OPENSSL_LIB/libssl.3.dylib" "$OPENSSL_LIB/libcrypto.3.dylib" "$app/Contents/Frameworks/"
 chmod u+w "$app/Contents/Frameworks/"*.dylib
-t="$app/Contents/Frameworks/libtorrent-rasterbar.2.0.dylib"
-install_name_tool -change /opt/homebrew/opt/openssl@3/lib/libssl.3.dylib @loader_path/libssl.3.dylib "$t"
-install_name_tool -change /opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib @loader_path/libcrypto.3.dylib "$t"
-install_name_tool -change /opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib @loader_path/libcrypto.3.dylib "$app/Contents/Frameworks/libssl.3.dylib"
+# Homebrew can link either through opt/ or directly to a versioned Cellar path.
+# Resolve both spellings to the shipped libraries before Developer ID library validation.
+for f in "$app"/Contents/Frameworks/*.dylib; do
+  while IFS= read -r dependency; do
+    case "$dependency" in
+      /*/libssl.3.dylib|/*/libcrypto.3.dylib)
+        install_name_tool -change "$dependency" "@loader_path/$(basename "$dependency")" "$f" ;;
+    esac
+  done < <(otool -L "$f" | tail -n +2 | awk '{print $1}')
+done
 xattr -cr "$app"; codesign --force --deep --sign - "$app"; codesign --verify --deep --strict "$app"
 ditto --noextattr "$app" "$target"; echo "Built: $target"

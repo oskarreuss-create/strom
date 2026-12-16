@@ -19,11 +19,7 @@ macOS 26 ou plus récent, Apple Silicon.
 ## Installation
 1. Téléchargez `STROM-<version>.dmg` (ou le `.zip`) depuis [Releases](../../releases).
 2. Faites glisser STRÖM dans Applications.
-3. L'app n'est pas signée avec un Apple Developer ID et n'est pas notarisée ; macOS affiche donc un avertissement au premier lancement. C'est normal pour une app indépendante. Ouvrez *Réglages Système → Confidentialité et sécurité*, repérez STRÖM et cliquez sur **Ouvrir quand même**. Ou exécutez dans le Terminal :
-
-```bash
-xattr -dr com.apple.quarantine /Applications/STRÖM.app
-```
+3. Ouvrez STRÖM. L'app est signée avec un Apple Developer ID et notarisée par Apple.
 
 Vérifiez le téléchargement avec `SHA256SUMS.txt` de la release : `shasum -a 256 STROM-<version>.dmg`.
 

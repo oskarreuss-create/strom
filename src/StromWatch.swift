@@ -44,7 +44,11 @@ import AppKit
         let fileURL = URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent(file.path)
         let megabyte: Int64 = 1 << 20
         let head = min(file.size, 16 * megabyte), tail = min(file.size, 4 * megabyte)
-        engine.streamWindow(item, file: file.index, offset: 0, bytes: head)
+        // Asking for pieces "urgently" makes libtorrent keep a single request per peer: with several far-away seeders that cut
+        // the speed to a third (measured: 30 instead of 86 MiB in 20 s). The torrent is fetched in order anyway, so urgency is
+        // only for the last 4 MiB, and for a film that has other large files in front of it.
+        let buried = file.offset > 64 * megabyte
+        if buried { engine.streamWindow(item, file: file.index, offset: 0, bytes: head) }
         if file.size > head { engine.streamWindow(item, file: file.index, offset: file.size - tail, bytes: tail) }
         let provider = engine.streamContiguousProvider(item, file: file.index)
         do { _ = try await server.start() } catch { phase = .failed("failed"); return }
@@ -63,7 +67,7 @@ import AppKit
                 if prefix >= need && tailReady { opened = true; phase = .idle; open(url) }
             }
             if prefix >= file.size { break }
-            engine.streamWindow(item, file: file.index, offset: prefix, bytes: 32 * megabyte)   // keep the next pieces coming
+            if buried { engine.streamWindow(item, file: file.index, offset: prefix, bytes: 32 * megabyte) }   // keep the next pieces coming
             try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
         if !Task.isCancelled { engine.streamStop(item); active = nil }   // finished: normal download rules again, the address stays valid

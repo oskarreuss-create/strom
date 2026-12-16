@@ -57,7 +57,7 @@ final class StromNotificationDelegate: NSObject, UNUserNotificationCenterDelegat
     let downloadStatusIndicator = DownloadStatusIndicator()
     @Published var pendingFiles: [URL] = []
     func application(_ application: NSApplication, open urls: [URL]) { pendingFiles.append(contentsOf: urls.filter(\.isFileURL)) }
-    func applicationDidFinishLaunching(_ notification: Notification) { ejectInstallerDisk() }
+    func applicationDidFinishLaunching(_ notification: Notification) { ejectInstallerDisk(); AppIconController.shared.start() }
     /// After the app was dragged into Applications and started from there, the installer disk image is no longer needed:
     /// eject it so it does not stay on the desktop. Only the exact installer volume is touched (name STRÖM holding STRÖM.app and the Applications link).
     private func ejectInstallerDisk() {
@@ -147,6 +147,17 @@ struct WindowSizeController: NSViewRepresentable {
         var previousFrame: NSRect?
         var previousMinSize: NSSize?
         var lastWidth: CGFloat = 0
+        var baseX: [NSWindow.ButtonType: CGFloat] = [:]
+        var observers: [NSObjectProtocol] = []
+        /// The three window buttons sit a little to the right, in line with the panel contents.
+        func nudgeButtons(_ window: NSWindow) {
+            for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                guard let button = window.standardWindowButton(kind) else { continue }
+                if baseX[kind] == nil { baseX[kind] = button.frame.origin.x }
+                let wanted = baseX[kind]! + 16
+                if abs(button.frame.origin.x - wanted) > 0.5 { button.setFrameOrigin(NSPoint(x: wanted, y: button.frame.origin.y)) }
+            }
+        }
     }
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> NSView { NSView() }
@@ -175,6 +186,17 @@ struct WindowSizeController: NSViewRepresentable {
                 if let frame = coordinator.previousFrame { window.setFrame(frame, display: true, animate: true) }
             }
             coordinator.wasCompact = compact
+            if !compact {
+                coordinator.nudgeButtons(window)
+                if coordinator.observers.isEmpty {
+                    for name in [NSWindow.didResizeNotification, NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification, NSWindow.didEndLiveResizeNotification] {
+                        coordinator.observers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak coordinator, weak window] _ in
+                            guard let coordinator, let window else { return }
+                            DispatchQueue.main.async { coordinator.nudgeButtons(window) }
+                        })
+                    }
+                }
+            }
         }
     }
 }
@@ -368,12 +390,16 @@ struct PreviewWindow: View {
     @AppStorage("interfaceOpacity") private var interfaceOpacity = 0.15
     @AppStorage("language") private var language = "en"
     @AppStorage("theme") private var theme = "auto"
+    @AppStorage("appIconAuto") private var appIconAuto = false
+    @AppStorage("appIconStyle") private var appIconStyle = "main"
+    @AppStorage("dockIconChoice") private var dockIconChoice = "follow"
+    @ObservedObject private var appIcon = AppIconController.shared
+    @State private var desktopIconShown = AppIconController.shared.desktopLauncherExists
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.controlActiveState) private var controlActiveState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var plusAngle = 0.0
     @AppStorage("allowSharing") private var allowSharing = false
-    @AppStorage("removeDownloadedFiles") private var removeDownloadedFiles = false
     @AppStorage("removeTorrentAfterCompletion") private var removeTorrentAfterCompletion = false
     @AppStorage("downloadDirectory") private var downloadDirectory = ""
     @AppStorage("torrentDirectory") private var torrentDirectory = ""
@@ -414,13 +440,9 @@ struct PreviewWindow: View {
           } else {
           HStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 8) {
-                if let url = Bundle.main.url(forResource: "StromLogo", withExtension: "png"), let logo = NSImage(contentsOf: url) {
+                if let url = Bundle.main.url(forResource: isLight ? "StromLogo" : "StromLogoDark", withExtension: "png"), let logo = NSImage(contentsOf: url) {
                     ZStack {
-                        if isLight { Image(nsImage: logo).resizable().scaledToFit() }
-                        else {
-                            Image(nsImage: logo).resizable().scaledToFit().colorInvert()
-                            Image(nsImage: logo).resizable().scaledToFit().mask { RedAccentMask() }
-                        }
+                        Image(nsImage: logo).resizable().scaledToFit()
                     }.frame(width: 225, height: 75).padding(.bottom, 18)
                 }
                 ForEach(0..<3, id: \.self) { index in
@@ -478,12 +500,11 @@ struct PreviewWindow: View {
                     Spacer()
                     ZStack(alignment: .topTrailing) {
                         HStack(spacing: 8) {
-                            Button { showSort.toggle() } label: { Image(systemName: "line.3.horizontal.decrease").font(.system(size: 16)).frame(width: 36, height: 36) }
+                            if showSort { sortPicker.transition(.opacity.combined(with: .move(edge: .trailing))) }
+                            Button { withAnimation(.easeOut(duration: 0.15)) { showSort.toggle() } } label: { Image(systemName: "line.3.horizontal.decrease").font(.system(size: 16)).frame(width: 36, height: 36) }
                                 .buttonStyle(.plain).modifier(QuickHint(label: t("Сортировка"))).accessibilityLabel(t("Сортировка"))
-                                .onHover { sortPointerChanged($0) }
                             Menu { Button(t("Торрент-файл…")) { chooseTorrent() }; Button(t("Magnet-ссылка…")) { magnet = ""; showMagnet = true } } label: { Image(systemName: "plus").font(.system(size: 18)).rotationEffect(.degrees(plusAngle)).frame(width: 36, height: 36) }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().modifier(QuickHint(label: t("Добавить новый торрент"))).accessibilityLabel(t("Добавить новый торрент"))
                         }
-                        if showSort { sortPicker.offset(x: -92, y: 0).zIndex(10) }
                     }.zIndex(5)
                 }.padding(30)
                 Divider().opacity(0.4)
@@ -504,8 +525,8 @@ struct PreviewWindow: View {
                     }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).animation(reduceMotion ? nil : .easeInOut(duration: 1.0), value: items(for: selection).map(\.id))
                 HStack { Circle().fill(allowSharing ? .green : .red).frame(width: 7, height: 7); Text(t(allowSharing ? "Экспорт включён" : "Экспорт отключён")); Spacer() }.font(.custom("Helvetica-Light", size: 11)).foregroundStyle(.secondary).padding(.horizontal, 30).padding(.vertical, 15)
-            }.frame(maxWidth: .infinity, maxHeight: .infinity).background(contentSurface.opacity(interfaceOpacity), in: RoundedRectangle(cornerRadius: 24)).glassEffect(.regular, in: .rect(cornerRadius: 24))
-          }.padding(18)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity).background { if showSort { Color.clear.contentShape(Rectangle()).onTapGesture { withAnimation(.easeOut(duration: 0.15)) { showSort = false } } } }.background(contentSurface.opacity(interfaceOpacity), in: RoundedRectangle(cornerRadius: 24)).glassEffect(.regular, in: .rect(cornerRadius: 24))
+          }.padding(18).padding(.top, 8).ignoresSafeArea(.container, edges: .top)
           }
         }.frame(minWidth: compact ? 0 : 780, minHeight: compact ? 0 : 500)
         // The whole window can be dragged from any spot that is not itself a control (controls keep their own gestures).
@@ -576,7 +597,6 @@ struct PreviewWindow: View {
                 folderRow("Скачанные файлы", path: $downloadDirectory)
                 folderRow("Торрент-файлы", path: $torrentDirectory)
                 Divider()
-                settingsSwitch("Удалять загрузку вместе со скачанными файлами", isOn: $removeDownloadedFiles)
                 settingsSwitch("Удалять торрент-файл после загрузки", isOn: plusBinding($removeTorrentAfterCompletion))
                 Text(t("Файлы перемещаются в Корзину. Исходный торрент-файл вне STRÖM не затрагивается.")).font(.custom("Helvetica-Light", size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Divider()
@@ -596,6 +616,8 @@ struct PreviewWindow: View {
                         Text(t("Автоматическая")).tag("auto"); Text(t("Дневная")).tag("light"); Text(t("Ночная")).tag("dark")
                     }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 340)
                 }
+                Divider()
+                appIconSettings
                 Divider()
                 HStack {
                     Text(t("Лицензия")); Spacer()
@@ -646,7 +668,7 @@ struct PreviewWindow: View {
           }
         }
         .onAppear {
-            if acceptedAgreement != agreementVersion { agreementStep = desktopShortcutOffered ? 1 : 3 } else if consentSent != agreementVersion { retryConsent() }
+            if acceptedAgreement != agreementVersion { agreementStep = desktopShortcutOffered ? 1 : 3 } else { prepareDefaultFolders(); if consentSent != agreementVersion { retryConsent() } }
             usage.noteLaunch()
             if updateCheckEnabled, acceptedAgreement == agreementVersion { Task { await update.check(endpoint: license.updateEndpoint, force: false) } }
             refreshEnginePlusAccess()
@@ -755,8 +777,8 @@ struct PreviewWindow: View {
         .alert("STRÖM", isPresented: $engine.showError) { Button(t("Понятно"), role: .cancel) {} } message: { Text(t(engine.errorMessage) + (engine.errorDetail.isEmpty ? "" : "\n" + engine.errorDetail)) }
         .alert(t("Удалить из списка?"), isPresented: Binding(get: { deleteCandidate != nil }, set: { if !$0 { deleteCandidate = nil } })) {
             Button(t("Отмена"), role: .cancel) { deleteCandidate = nil }
-            Button(t("Удалить"), role: .destructive) { if let item = deleteCandidate { let removed = engine.remove(item, includingData: removeDownloadedFiles); if removed { selected = nil }; deleteCandidate = nil } }
-        } message: { Text(t(removeDownloadedFiles ? "Скачанные файлы будут перемещены в Корзину." : "Скачанные файлы останутся на диске.")) }
+            Button(t("Удалить"), role: .destructive) { if let item = deleteCandidate { let removed = engine.remove(item); if removed { selected = nil }; deleteCandidate = nil } }
+        } message: { Text(t("Скачанные файлы останутся на диске.")) }
     }
 
     private func plusBinding(_ binding: Binding<Bool>) -> Binding<Bool> {
@@ -779,22 +801,32 @@ struct PreviewWindow: View {
     }
     // ---- Desktop shortcut, offered once after the first-launch agreement (like an installer on Windows) ----
     private func createDesktopShortcut() {
-        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask)[0]
-        var target = desktop.appendingPathComponent("STRÖM"); var suffix = 2
-        while FileManager.default.fileExists(atPath: target.path) { target = desktop.appendingPathComponent("STRÖM \(suffix)"); suffix += 1 }
-        do {
-            let data = try Bundle.main.bundleURL.bookmarkData(options: .suitableForBookmarkFile)
-            try URL.writeBookmarkData(data, to: target)
-            // Always the pale frosted-glass mark (like the BÜHNE icon): it reads on light and dark desktops.
-            if let icon = Bundle.main.url(forResource: "STROM-icon-glass", withExtension: "icns").flatMap({ NSImage(contentsOf: $0) }) {
-                _ = NSWorkspace.shared.setIcon(icon, forFile: target.path, options: [])
-            }
-        } catch { engine.report("Не удалось создать ярлык.", detail: error.localizedDescription) }
+        do { try AppIconController.shared.createDesktopLauncher() }
+        catch { engine.report("Не удалось создать ярлык.", detail: error.localizedDescription) }
     }
     private func finishAgreement(stats: Bool) {
         statsEnabled = stats; acceptedAgreement = agreementVersion; agreementStep = 0; agreementReview = false
         if !desktopShortcutOffered { desktopShortcutOffered = true; if shortcutTick && canMakeDesktopShortcut { createDesktopShortcut() } }
+        prepareDefaultFolders()
         retryConsent()
+    }
+    /// The STRÖM folder in Movies (not synced with iCloud, so its icon stays; with our logo as its icon) takes the downloads by default,
+    /// and the torrent files go to a folder inside it. Folders the user already chose are left alone.
+    private func prepareDefaultFolders() {
+        let manager = FileManager.default
+        let home = manager.urls(for: .moviesDirectory, in: .userDomainMask)[0].appendingPathComponent("Ström", isDirectory: true)
+        let torrents = home.appendingPathComponent("Torrent Files", isDirectory: true)
+        guard downloadDirectory.isEmpty || torrentDirectory.isEmpty else { return }
+        let existed = manager.fileExists(atPath: home.path)
+        do {
+            try manager.createDirectory(at: home, withIntermediateDirectories: true)
+            if torrentDirectory.isEmpty { try manager.createDirectory(at: torrents, withIntermediateDirectories: true) }
+        } catch { engine.report("Не удалось создать папку STRÖM.", detail: error.localizedDescription); return }
+        if !existed, let url = Bundle.main.url(forResource: "AppIconMain", withExtension: "png"), let icon = NSImage(contentsOf: url) {
+            _ = NSWorkspace.shared.setIcon(icon, forFile: home.path, options: [])
+        }
+        if downloadDirectory.isEmpty { downloadDirectory = home.path }
+        if torrentDirectory.isEmpty { torrentDirectory = torrents.path }
     }
     /// One send at a time: two at once would race to create the device key.
     private func retryConsent() {
@@ -938,8 +970,51 @@ struct PreviewWindow: View {
         }.padding(26).frame(width: 440)
     }
     private func t(_ key: String) -> String { tr(key, language) }
+    private var appIconSettings: some View {
+        let chosen = AppIconStyle(rawValue: appIconStyle) ?? .main
+        let shown = appIconAuto ? appIcon.current : chosen
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(t("Значок программы")).font(.custom("Helvetica", size: 14))
+            settingsSwitch("Менять значок автоматически", isOn: $appIconAuto)
+            HStack(spacing: 12) {
+                ForEach(AppIconStyle.allCases) { style in
+                    Button { appIconStyle = style.rawValue } label: {
+                        VStack(spacing: 6) {
+                            Group { if let image = style.image { Image(nsImage: image).resizable().interpolation(.high).scaledToFit() } else { Color.clear } }.frame(width: 64, height: 64)
+                            Text(style.title(language)).font(.custom("Helvetica-Light", size: 12))
+                        }.padding(.vertical, 10).frame(maxWidth: .infinity)
+                            .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
+                            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(shown == style ? Color.accentColor : .clear, lineWidth: 2))
+                            .opacity(appIconAuto && shown != style ? 0.55 : 1)
+                    }.buttonStyle(.plain).disabled(appIconAuto)
+                }
+            }
+            if appIconAuto {
+                Text("\(t("Сейчас по этому правилу:")) \(appIcon.current.title(language))").font(.custom("Helvetica-Light", size: 12)).foregroundStyle(.secondary)
+            }
+            Text(t("С 12:00 до 16:00 всегда основной значок. В остальное время значок подбирается под тему macOS: на светлой — тёмный, на тёмной — светлый. Пока программа закрыта, значок не меняется.")).font(.custom("Helvetica-Light", size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Text(t("Значок в Dock")); Spacer(minLength: 12)
+                Picker(t("Значок в Dock"), selection: $dockIconChoice) {
+                    Text(t("Как на рабочем столе")).tag("follow")
+                    ForEach(AppIconStyle.allCases) { Text($0.title(language)).tag($0.rawValue) }
+                }.labelsHidden().fixedSize()
+            }
+            Text(t("Если выбрать свой значок, в Dock он меняться не будет")).font(.custom("Helvetica-Light", size: 11)).foregroundStyle(.secondary)
+            settingsSwitch("Показывать значок на рабочем столе", isOn: Binding(get: { desktopIconShown }, set: { on in
+                if on { do { try appIcon.createDesktopLauncher() } catch { engine.report("Не удалось создать ярлык.", detail: error.localizedDescription) } }
+                else { appIcon.removeDesktopLauncher() }
+                desktopIconShown = appIcon.desktopLauncherExists
+            })).disabled(appIcon.checkingDesktopLauncher)
+        }
+        .onChange(of: appIconAuto) { _, _ in appIcon.apply() }
+        .onChange(of: appIconStyle) { _, _ in appIcon.apply() }
+        .onChange(of: dockIconChoice) { _, _ in appIcon.apply() }
+        .onChange(of: appIcon.desktopLauncherExists) { _, exists in desktopIconShown = exists }
+        .onAppear { desktopIconShown = appIcon.desktopLauncherExists; appIcon.refreshDesktopLauncher() }
+    }
     private var sortPicker: some View {
-        VStack(spacing: 3) {
+        HStack(spacing: 3) {
             ForEach(0..<4, id: \.self) { index in
                 let labels = ["Дата добавления", "Скорость", "Объём", "Приоритет"]
                 let icons = ["calendar", "speedometer", "arrow.down.to.line", "arrow.up.arrow.down"]
@@ -951,7 +1026,7 @@ struct PreviewWindow: View {
                         }.contentShape(Circle())
                 }.buttonStyle(.plain).contentShape(Circle()).modifier(QuickHint(label: t(labels[index])))
             }
-        }.padding(5).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18)).overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.primary.opacity(0.16))).shadow(color: .black.opacity(0.16), radius: 8, y: 4).onHover { sortPointerChanged($0) }
+        }.padding(5).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18)).overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.primary.opacity(0.16))).shadow(color: .black.opacity(0.16), radius: 8, y: 4)
     }
     private func chooseSort(_ option: Int) {
         if sortOption == option { sortAscending.toggle() }
@@ -994,17 +1069,24 @@ struct PreviewWindow: View {
         HStack(spacing: 16) {
             Button { reveal(item) } label: { Image(systemName: "magnifyingglass") }.buttonStyle(.borderless).help(t("Показать в Finder")).accessibilityLabel(t("Показать в Finder"))
             Button { selected = item } label: {
-                HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(item.name.isEmpty ? t("Поиск информации…") : item.name)
-                        .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                    Text(bytes(item.size)).frame(width: 90, alignment: .trailing)
-                    Text((engine.records[item.id]?.speedTotal ?? 0) > 0 ? "Ø \(speed(average(item)))/s" : "Ø —").frame(width: 130, alignment: .trailing)
-                }.contentShape(Rectangle())
+                        .font(.custom("Helvetica-Bold", size: 13)).lineLimit(2)
+                    HStack(spacing: 10) {
+                        Text(bytes(item.size))
+                        Text((engine.records[item.id]?.speedTotal ?? 0) > 0 ? "Ø \(speed(average(item)))/s" : "Ø —")
+                    }.foregroundStyle(.secondary).lineLimit(1)
+                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain).frame(maxWidth: .infinity, alignment: .leading).accessibilityLabel(item.name.isEmpty ? t("Поиск информации…") : item.name).accessibilityHint(t("Статистика"))
             if !engine.sharingAllowed(item) { sharingLock }
             playButton(item)
+            verifyButton(item)
             Button { deleteCandidate = item } label: { Image(systemName: "trash") }.buttonStyle(.borderless).help(t("Удалить"))
         }.font(.custom("Helvetica-Light", size: 12)).padding(14).background((isLight ? Color.black : Color.white).opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+    }
+    private func verifyButton(_ item: TorrentItem) -> some View {
+        Button { engine.verify(item) } label: { Image(systemName: "checkmark.arrow.trianglehead.counterclockwise") }
+            .buttonStyle(.borderless).disabled(item.id < 0 || item.checking).help(t("Проверить и докачать файл"))
     }
     private func torrentRow(_ item: TorrentItem) -> some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -1014,7 +1096,8 @@ struct PreviewWindow: View {
                 Text("\(Int(item.progress * 100))%").monospacedDigit()
                 if !engine.sharingAllowed(item) { sharingLock }
                 playButton(item)
-                Button { engine.pause(item) } label: { Image(systemName: (engine.records[item.id]?.paused ?? false) ? "play.fill" : "pause.fill") }.buttonStyle(.borderless).help(t((engine.records[item.id]?.paused ?? false) ? "Продолжить" : "Приостановить"))
+                verifyButton(item)
+                Button { engine.pause(item) } label: { Image(systemName: (engine.records[item.id]?.paused ?? false) ? "play.fill" : "pause.fill") }.buttonStyle(.borderless).disabled(item.id < 0).help(t((engine.records[item.id]?.paused ?? false) ? "Продолжить" : "Приостановить"))
                 if engine.records[item.id]?.stopped == true { Button { deleteCandidate = item } label: { Image(systemName: "trash") }.buttonStyle(.borderless).help(t("Удалить")) }
                 else { Button { engine.stop(item) } label: { Image(systemName: "stop.fill") }.buttonStyle(.borderless).help(t("Остановить")) }
             }
@@ -1082,7 +1165,12 @@ struct PreviewWindow: View {
     }
     @ViewBuilder private func playButton(_ item: TorrentItem) -> some View {
         #if STROM_VIDEO_PREVIEW
-        Button { watch(item) } label: { RoundedPlay().fill(.primary).frame(width: 25, height: 25).frame(width: 34, height: 30).contentShape(Rectangle()) }.buttonStyle(.borderless).help(t("Смотреть")).accessibilityLabel(t("Смотреть"))
+        Button { watch(item) } label: {
+            Group {
+                if let icon = Self.playerAppIcon { Image(nsImage: icon).resizable().interpolation(.high).aspectRatio(contentMode: .fit) }
+                else { Image(systemName: "play.rectangle.fill").resizable().aspectRatio(contentMode: .fit) }
+            }.frame(width: 25, height: 25).frame(width: 34, height: 30).contentShape(Rectangle())
+        }.buttonStyle(.borderless).help(t("Смотреть") + " — BÜHNE").accessibilityLabel(t("Смотреть") + " — BÜHNE")
         #endif
     }
     private func playerApp() -> URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.playerBundleID) }
@@ -1106,7 +1194,7 @@ struct PreviewWindow: View {
         guard let app = playerApp() else { showPlayerMissing = true; return }
         // Finished: open the file itself. Otherwise stream it while it downloads.
         if item.complete, let file = videoFile(for: item) { NSWorkspace.shared.open([file], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()); return }
-        if engine.records[item.id]?.paused == true { engine.pause(item) }   // a paused download is resumed to be watched
+        if engine.records[item.id]?.paused == true { engine.resumeForWatching(item) }   // a paused download is resumed to be watched
         watcher.start(item, engine: engine) { url in
             var parts = URLComponents(); parts.scheme = "buehne"; parts.host = "open"; parts.queryItems = [URLQueryItem(name: "path", value: url.absoluteString)]
             if let link = parts.url, let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.playerBundleID) {

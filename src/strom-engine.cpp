@@ -1,3 +1,5 @@
+#include <string>
+#include <cctype>
 #include <libtorrent/session.hpp>
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/torrent_status.hpp>
@@ -19,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <set>
 
 namespace lt = libtorrent;
@@ -34,6 +37,7 @@ struct GuardTorrent : lt::torrent_plugin {
         return std::make_shared<GuardPeer>(blocked);
     }
 };
+static bool film_order(lt::torrent_handle const& h);
 struct Engine {
     lt::session session;
     std::vector<lt::torrent_handle> handles;
@@ -47,10 +51,29 @@ struct Engine {
     std::mutex mutex;
     Engine() {
         lt::settings_pack queueSettings;
+        // Never memory-mapped files: on exFAT (USB sticks) macOS silently loses mapped writes, and a film then has its
+        // full size but holes inside (measured 2026-12-16: 1229 of 2560 pieces of a 5 GB file never reached the stick).
+        // Every file is "smaller than the cutoff", so libtorrent reads and writes it with ordinary pread/pwrite.
+        queueSettings.set_int(lt::settings_pack::mmap_file_size_cutoff, std::numeric_limits<int>::max());
+        queueSettings.set_int(lt::settings_pack::disk_write_mode, lt::settings_pack::always_pwrite);
+        // Use everything a swarm offers: ask every tracker (not only the first that answers), try new peers quickly
+        // and keep more requests in flight to the fast ones.
+        queueSettings.set_bool(lt::settings_pack::announce_to_all_trackers, true);
+        queueSettings.set_bool(lt::settings_pack::announce_to_all_tiers, true);
+        queueSettings.set_int(lt::settings_pack::connections_limit, 800);
+        queueSettings.set_int(lt::settings_pack::connection_speed, 100);
+        queueSettings.set_int(lt::settings_pack::torrent_connect_boost, 100);
+        queueSettings.set_int(lt::settings_pack::peer_connect_timeout, 10);
+        queueSettings.set_int(lt::settings_pack::min_reconnect_time, 10);
+        queueSettings.set_int(lt::settings_pack::max_failcount, 6);
+        queueSettings.set_int(lt::settings_pack::max_out_request_queue, 1500);
+        queueSettings.set_int(lt::settings_pack::request_queue_time, 5);
         queueSettings.set_int(lt::settings_pack::active_downloads, 3);
         queueSettings.set_int(lt::settings_pack::active_limit, 10);
         queueSettings.set_int(lt::settings_pack::auto_manage_interval, 3);
         queueSettings.set_bool(lt::settings_pack::dont_count_slow_torrents, false);
+        // "status" brings metadata_received_alert: a magnet link learns only then that it is a film.
+        queueSettings.set_int(lt::settings_pack::alert_mask, lt::alert_category::error | lt::alert_category::status);
         session.apply_settings(queueSettings);
 #ifdef STROM_TESTING
         lt::settings_pack settings;
@@ -71,6 +94,10 @@ struct Engine {
     void collect() {
         std::vector<lt::alert*> alerts; session.pop_alerts(&alerts);
         for (auto* alert : alerts) {
+            if (auto* known = lt::alert_cast<lt::metadata_received_alert>(alert)) {
+                if (film_order(known->handle)) known->handle.set_flags(lt::torrent_flags::sequential_download);
+                continue;
+            }
             auto* saved = lt::alert_cast<lt::save_resume_data_alert>(alert);
             auto* failed = lt::alert_cast<lt::save_resume_data_failed_alert>(alert);
             if (!saved && !failed) continue;
@@ -113,6 +140,23 @@ static std::string json_quote(std::string const& input) {
     }
     out << '"'; return out.str();
 }
+// A film (one video makes up most of the torrent) is always downloaded from the beginning to the end,
+// so that 10 % downloaded means 10 % that can be watched.
+static bool prefers_order(std::shared_ptr<const lt::torrent_info> const& ti) {
+    if (!ti) return false;
+    static const std::set<std::string> video{"mp4","m4v","mov","mkv","avi","webm","ts","m2ts","mts","mpg","mpeg","wmv","flv"};
+    auto const& fs = ti->files(); long long best = 0; bool film = false;
+    for (auto i : fs.file_range()) {
+        if (fs.file_size(i) <= best) continue;
+        best = fs.file_size(i);
+        std::string name(fs.file_name(i)); auto dot = name.rfind('.');
+        std::string ext = dot == std::string::npos ? "" : name.substr(dot + 1);
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        film = video.count(ext) > 0;
+    }
+    return film && best * 2 > fs.total_size();
+}
+static bool film_order(lt::torrent_handle const& h) { return h.is_valid() && prefers_order(h.torrent_file()); }
 extern "C" {
 void* strom_create() { try { return new Engine; } catch (std::exception const& e) { last_error=e.what(); return nullptr; } }
 void strom_destroy(void* p) { delete static_cast<Engine*>(p); }
@@ -162,6 +206,7 @@ int strom_add(void* p, const char* source, const char* directory, int start_paus
         params.flags |= lt::torrent_flags::duplicate_is_error;
         std::lock_guard<std::mutex> lock(e->mutex);
         auto h=e->session.add_torrent(params);
+        if (prefers_order(h.torrent_file())) h.set_flags(lt::torrent_flags::sequential_download);
         e->handles.push_back(h);
         e->sharingBlocks.push_back(guard);
         e->priorities.push_back(3);
@@ -208,6 +253,13 @@ void strom_pause(void* p, int id, int paused) {
     if(id<0 || id>=int(e->handles.size()) || !e->handles[id].is_valid()) return;
     if(paused) { e->handles[id].unset_flags(lt::torrent_flags::auto_managed); e->handles[id].pause(); }
     else { e->handles[id].set_flags(lt::torrent_flags::auto_managed); e->handles[id].resume(); e->reorder(); }
+}
+// Reads the files again and downloads whatever is missing or damaged; also resumes a paused torrent.
+void strom_recheck(void* p, int id) {
+    if (!p) return; auto* e=static_cast<Engine*>(p); std::lock_guard<std::mutex> lock(e->mutex);
+    if (id<0 || id>=int(e->handles.size()) || !e->handles[id].is_valid()) return;
+    e->handles[id].force_recheck();
+    e->handles[id].set_flags(lt::torrent_flags::auto_managed); e->handles[id].resume(); e->reorder();
 }
 void strom_priority(void* p, int id, int priority) {
     if (!p) return; auto* e=static_cast<Engine*>(p); std::lock_guard<std::mutex> lock(e->mutex);
@@ -270,7 +322,9 @@ int strom_stream_prepare(void* p, int id, int file) {
         auto& h = e->handles[id]; auto ti = h.torrent_file(); if (!ti) return 0;
         if (file<0 || file>=ti->files().num_files()) return 0;
         h.set_flags(lt::torrent_flags::sequential_download);
-        h.file_priority(lt::file_index_t(file), lt::top_priority);
+        // Never top_priority here: libtorrent takes pieces of that priority before the in-order ones and in no order at all
+        // (measured: 12 MB/s downloaded, only 3 MB/s of it in order). This also repairs films an older version marked so.
+        h.file_priority(lt::file_index_t(file), lt::default_priority);
         return 1;
     } catch (...) { return 0; }
 }
@@ -295,7 +349,8 @@ int strom_stream_window(void* p, int id, int file, long long offset, long long b
 void strom_stream_stop(void* p, int id) {
     if (!p) return; auto* e=static_cast<Engine*>(p); std::lock_guard<std::mutex> lock(e->mutex);
     if (id<0 || id>=int(e->handles.size()) || !e->handles[id].is_valid()) return;
-    e->handles[id].unset_flags(lt::torrent_flags::sequential_download); e->handles[id].clear_piece_deadlines();
+    if (!prefers_order(e->handles[id].torrent_file())) e->handles[id].unset_flags(lt::torrent_flags::sequential_download);
+    e->handles[id].clear_piece_deadlines();
 }
 #ifdef STROM_TESTING
 int strom_test_restored(void* p, int id) { auto* e=static_cast<Engine*>(p); return e->restored.at(id) ? 1 : 0; }
